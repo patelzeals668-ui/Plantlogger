@@ -129,6 +129,7 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
                 ? await _client!.ReadHoldingRegistersAsync(config.UnitId, addr, count, ct)
                 : await _client!.ReadInputRegistersAsync(config.UnitId, addr, count, ct);
 
+            ct.ThrowIfCancellationRequested();
             var decoded = _decoder.Decode(mapping, registers);
             LastSuccessfulCommunicationUtc = DateTime.UtcNow;
 
@@ -142,7 +143,11 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
             return new RegisterTestResultDto(false, null, mapping.Parameter?.Unit, decoded.Quality,
                 decoded.ErrorMessage ?? "Decode failed.", registers);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            if (_client is not null && !_client.IsConnected) SetState(ConnectionState.Faulted);
+            throw;
+        }
         catch (Exception ex)
         {
             if (_client?.IsConnected != true) SetState(ConnectionState.Faulted);
@@ -187,6 +192,7 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
                     continue;
                 }
 
+                ct.ThrowIfCancellationRequested();
                 foreach (var item in group.Items)
                 {
                     var decoded = _reader.DecodeFromGroup(item, group, registers);
@@ -199,7 +205,11 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
             if (results.Any(r => r.Item2.Quality is ReadingQuality.Good or ReadingQuality.Simulated))
                 LastSuccessfulCommunicationUtc = DateTime.UtcNow;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            if (_client is not null && !_client.IsConnected) SetState(ConnectionState.Faulted);
+            throw;
+        }
         catch (Exception ex)
         {
             if (_client?.IsConnected != true) SetState(ConnectionState.Faulted);
