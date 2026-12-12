@@ -18,7 +18,7 @@ public sealed class NModbusClient : IModbusClient
     private IModbusMaster? _master;
     private int _requestTimeoutMs = 2000;
 
-    public bool IsConnected => _tcp?.Connected == true && _master is not null;
+    public bool IsConnected => State == ConnectionState.Connected && _tcp?.Connected == true && _master is not null;
     public ConnectionState State { get; private set; } = ConnectionState.Disconnected;
 
     public NModbusClient(ILogger<NModbusClient> logger) => _logger = logger;
@@ -86,11 +86,16 @@ public sealed class NModbusClient : IModbusClient
                 throw new InvalidOperationException("Modbus client is not connected.");
 
             // NModbus sync API — run on thread pool to avoid blocking UI; still serialized by gate
-            return await Task.Run(read, cancellationToken);
+            var registers = await Task.Run(read, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            return registers;
         }
         catch
         {
             State = ConnectionState.Faulted;
+            // A failed or cancelled transaction may leave the TCP stream out of sync.
+            // Discard it so the next acquisition opens a fresh connection.
+            await DisposeConnectionAsync();
             throw;
         }
         finally

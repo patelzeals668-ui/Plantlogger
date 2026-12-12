@@ -17,7 +17,7 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
     private readonly IRegisterDecoder _decoder;
     private readonly IRegisterAddressConverter _addressConverter;
     private readonly RegisterReader _reader;
-    private readonly object _sync = new();
+    private readonly SemaphoreSlim _connectionGate = new(1, 1);
 
     private IModbusClient? _client;
     private PlcConfiguration? _config;
@@ -39,23 +39,38 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
         _reader = new RegisterReader(addressConverter, decoder);
     }
 
-    public async Task ConnectAsync(PlcConfiguration config, CancellationToken ct = default)
+    public Task ConnectAsync(PlcConfiguration config, CancellationToken ct = default) =>
+        WithConnectionLockAsync(() => ConnectCoreAsync(config, ct), ct);
+
+    private async Task ConnectCoreAsync(PlcConfiguration config, CancellationToken ct)
     {
-        await DisconnectAsync(ct);
+        await DisconnectCoreAsync(ct);
         _config = config;
         _client = CreateClient(config);
-        SetState(config.IsSimulationMode ? ConnectionState.Connecting : ConnectionState.Connecting);
+        SetState(ConnectionState.Connecting);
 
         if (_client is NModbusClient nmodbus)
             nmodbus.SetRequestTimeout(config.RequestTimeoutMs);
 
-        await _client.ConnectAsync(config.IpAddress, config.Port, config.ConnectionTimeoutMs, ct);
+        try
+        {
+            await _client.ConnectAsync(config.IpAddress, config.Port, config.ConnectionTimeoutMs, ct);
+            ct.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            await DisconnectCoreAsync(CancellationToken.None);
+            SetState(ct.IsCancellationRequested ? ConnectionState.Disconnected : ConnectionState.Faulted);
+            throw;
+        }
         SetState(config.IsSimulationMode ? ConnectionState.Simulated : ConnectionState.Connected);
-        LastSuccessfulCommunicationUtc = DateTime.UtcNow;
         _logger.LogInformation("PLC connection established ({Mode})", config.IsSimulationMode ? "SIMULATION" : "HARDWARE");
     }
 
-    public async Task DisconnectAsync(CancellationToken ct = default)
+    public Task DisconnectAsync(CancellationToken ct = default) =>
+        WithConnectionLockAsync(() => DisconnectCoreAsync(ct), ct);
+
+    private async Task DisconnectCoreAsync(CancellationToken ct)
     {
         if (_client is not null)
         {
@@ -63,6 +78,7 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
             await _client.DisposeAsync();
             _client = null;
         }
+        _config = null;
         SetState(ConnectionState.Disconnected);
     }
 
@@ -72,6 +88,7 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
         IModbusClient? temp = null;
         try
         {
+            ct.ThrowIfCancellationRequested();
             temp = CreateClient(config);
             if (temp is NModbusClient n) n.SetRequestTimeout(config.RequestTimeoutMs);
             await temp.ConnectAsync(config.IpAddress, config.Port, config.ConnectionTimeoutMs, ct);
@@ -79,13 +96,14 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
             // Actual Modbus operation — not merely TCP connect
             _ = await temp.ReadHoldingRegistersAsync(config.UnitId, 0, 1, ct);
             sw.Stop();
-            LastSuccessfulCommunicationUtc = DateTime.UtcNow;
+            ct.ThrowIfCancellationRequested();
             return new ConnectionTestResultDto(true,
                 config.IsSimulationMode
                     ? "Simulation Modbus read succeeded."
                     : "Modbus holding register read succeeded.",
                 (int)sw.ElapsedMilliseconds, DateTime.UtcNow);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             sw.Stop();
@@ -97,7 +115,10 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
         }
     }
 
-    public async Task<RegisterTestResultDto> TestRegisterAsync(PlcConfiguration config, PlcRegisterMapping mapping, CancellationToken ct = default)
+    public Task<RegisterTestResultDto> TestRegisterAsync(PlcConfiguration config, PlcRegisterMapping mapping, CancellationToken ct = default) =>
+        WithConnectionLockAsync(() => TestRegisterCoreAsync(config, mapping, ct), ct);
+
+    private async Task<RegisterTestResultDto> TestRegisterCoreAsync(PlcConfiguration config, PlcRegisterMapping mapping, CancellationToken ct)
     {
         try
         {
@@ -121,17 +142,23 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
             return new RegisterTestResultDto(false, null, mapping.Parameter?.Unit, decoded.Quality,
                 decoded.ErrorMessage ?? "Decode failed.", registers);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            if (_client?.IsConnected != true) SetState(ConnectionState.Faulted);
             return new RegisterTestResultDto(false, null, mapping.Parameter?.Unit, ReadingQuality.CommunicationFailure,
                 ex.Message, null);
         }
     }
 
-    public async Task<IReadOnlyList<(PlcRegisterMapping Mapping, DecodedValue Value)>> ReadEnabledMappingsAsync(
+    public Task<IReadOnlyList<(PlcRegisterMapping Mapping, DecodedValue Value)>> ReadEnabledMappingsAsync(
         PlcConfiguration config,
         IReadOnlyList<PlcRegisterMapping> mappings,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        WithConnectionLockAsync(() => ReadEnabledMappingsCoreAsync(config, mappings, ct), ct);
+
+    private async Task<IReadOnlyList<(PlcRegisterMapping Mapping, DecodedValue Value)>> ReadEnabledMappingsCoreAsync(
+        PlcConfiguration config, IReadOnlyList<PlcRegisterMapping> mappings, CancellationToken ct)
     {
         var results = new List<(PlcRegisterMapping, DecodedValue)>();
         try
@@ -141,15 +168,20 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
 
             foreach (var group in groups)
             {
+                ct.ThrowIfCancellationRequested();
                 ushort[] registers;
                 try
                 {
+                    if (_client?.IsConnected != true)
+                        throw new InvalidOperationException("PLC connection lost during acquisition.");
                     registers = group.FunctionCode == ModbusFunctionCode.ReadHoldingRegisters
                         ? await _client!.ReadHoldingRegistersAsync(config.UnitId, group.StartAddress, (ushort)group.RegisterCount, ct)
                         : await _client!.ReadInputRegistersAsync(config.UnitId, group.StartAddress, (ushort)group.RegisterCount, ct);
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
+                    if (_client?.IsConnected != true) SetState(ConnectionState.Faulted);
                     foreach (var item in group.Items)
                         results.Add((item.Mapping, DecodedValue.Failure(ex.Message)));
                     continue;
@@ -167,11 +199,14 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
             if (results.Any(r => r.Item2.Quality is ReadingQuality.Good or ReadingQuality.Simulated))
                 LastSuccessfulCommunicationUtc = DateTime.UtcNow;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            if (_client?.IsConnected != true) SetState(ConnectionState.Faulted);
             _logger.LogError(ex, "Failed reading mappings");
             foreach (var m in mappings)
-                results.Add((m, DecodedValue.Failure(ex.Message)));
+                if (!results.Any(r => ReferenceEquals(r.Item1, m)))
+                    results.Add((m, DecodedValue.Failure(ex.Message)));
         }
 
         return results;
@@ -179,10 +214,28 @@ public sealed class ModbusConnectionService : IModbusConnectionService, IAsyncDi
 
     private async Task EnsureConnectedAsync(PlcConfiguration config, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (_client is not null && _client.IsConnected && _config?.Id == config.Id &&
-            _config.IsSimulationMode == config.IsSimulationMode)
+            _config.IsSimulationMode == config.IsSimulationMode &&
+            _config.IpAddress == config.IpAddress && _config.Port == config.Port &&
+            _config.UnitId == config.UnitId && _config.RequestTimeoutMs == config.RequestTimeoutMs &&
+            _config.ConnectionTimeoutMs == config.ConnectionTimeoutMs)
             return;
-        await ConnectAsync(config, ct);
+        await ConnectCoreAsync(config, ct);
+    }
+
+    private async Task WithConnectionLockAsync(Func<Task> operation, CancellationToken ct)
+    {
+        await _connectionGate.WaitAsync(ct);
+        try { await operation(); }
+        finally { _connectionGate.Release(); }
+    }
+
+    private async Task<T> WithConnectionLockAsync<T>(Func<Task<T>> operation, CancellationToken ct)
+    {
+        await _connectionGate.WaitAsync(ct);
+        try { return await operation(); }
+        finally { _connectionGate.Release(); }
     }
 
     private IModbusClient CreateClient(PlcConfiguration config)

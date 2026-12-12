@@ -152,6 +152,7 @@ public sealed class DataLoggingService : IDataLoggingService, IAsyncDisposable
                 if (int.TryParse(raw, out var parsed) && parsed >= 5)
                     intervalSec = parsed;
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch { /* use default */ }
 
             try
@@ -247,6 +248,7 @@ public sealed class DataLoggingService : IDataLoggingService, IAsyncDisposable
             LastSuccessfulCollectionUtc = now;
             ConsecutiveFailureCount = 0;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to persist readings; enqueueing pending records");
@@ -293,6 +295,7 @@ public sealed class DataLoggingService : IDataLoggingService, IAsyncDisposable
             await _readings.InsertBatchAsync(readings, ct);
             await _pending.DeleteAsync(batch.Select(b => b.Id), ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             await _pending.IncrementRetryAsync(batch.Select(b => b.Id), ct);
