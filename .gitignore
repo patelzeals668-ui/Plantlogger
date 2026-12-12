@@ -1,0 +1,55 @@
+
+# .NET build files
+**/bin/
+**/obj/
+**/publish/
+**/TestResults/
+
+# Node.js
+**/node_modules/
+**/dist/
+**/.vite/
+**/coverage/
+
+# IDE
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+
+# Build artifacts
+artifacts/
+*.exe
+*.msi
+*.dll
+*.pdb
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+**/appsettings.Local.json
+**/appsettings.Production.json
+**/secrets.json
+*.pfx
+*.pem
+*.key
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.mdf
+*.ldf
+*.bak
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+*.tmp
+*.cache
+Thumbs.db
+.DS_Store
